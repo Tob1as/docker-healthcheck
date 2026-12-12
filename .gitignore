@@ -8,6 +8,10 @@
 *.so
 *.dylib
 
+# Build output (Makefile / build.ps1)
+/build/
+/healthcheck
+
 # Test binary, built with `go test -c`
 *.test
 
@@ -23,3 +27,5 @@ go.work.sum
 
 # env file
 .env
+
+temp/

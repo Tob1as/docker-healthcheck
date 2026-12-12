@@ -1,96 +1,56 @@
 package main
 
 import (
-    "crypto/tls"
-    "flag"
-    "fmt"
-    "log"
-    "net/http"
-    "os"
-    "strconv"
-    "time"
+	"fmt"
+	"io"
+	"log"
+	"os"
+
+	"github.com/Tob1as/docker-healthcheck/internal/check"
+	"github.com/Tob1as/docker-healthcheck/internal/config"
+)
+
+// Set at build time via -ldflags "-X main.version=... -X main.gitCommit=... -X main.buildDate=...".
+var (
+	version   = "dev"
+	gitCommit = "unknown"
+	buildDate = "unknown"
 )
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
+}
 
-    help := flag.Bool("help", false, "Show help message")
-    flag.Parse()
+// run executes the healthcheck and returns the exit code.
+// Docker HEALTHCHECK: 0 = healthy, 1 = unhealthy, 2 = reserved (must not be used).
+func run(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	log.SetOutput(stderr) // warnings, debug output and the result
 
-    if *help {
-        fmt.Println("Usage: healthcheck [OPTIONS]")
-        fmt.Println()
-        fmt.Println("Simple Healthcheck for Container Images with Webserver written in GO! <https://github.com/Tob1as/docker-healthcheck>")
-        fmt.Println()
-        fmt.Println("Environment Variables:")
-        fmt.Println("  HEALTHCHECK_URL              Full URL of the endpoint (overrides other options for url).")
-        fmt.Println("  HEALTHCHECK_HOST             Hostname of the server (default: localhost).")
-        fmt.Println("  HEALTHCHECK_PROTOCOL         Protocol to use (http or https, default: http).")
-        fmt.Println("  HEALTHCHECK_PORT             Port of the server (default: 8080).")
-        fmt.Println("  HEALTHCHECK_PATH             Path on the server (default: /).")
-        fmt.Println("  HEALTHCHECK_SKIP_TLS_VERIFY  Set to true to disable TLS certificate verification (default: false).")
-        fmt.Println()
-        fmt.Println("Example Usage:")
-        fmt.Println("  healthcheck")
-        fmt.Println("  healthcheck --help")
-        fmt.Println("  HEALTHCHECK_URL=http://localhost:8080/ healthcheck")
-        os.Exit(0)
-    }
+	parsed, err := config.ParseArgs(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "[healthcheck] ERROR: %v\nRun 'healthcheck --help' for usage.\n", err)
+		return 1
+	}
 
-    fullURL := os.Getenv("HEALTHCHECK_URL")
-    if fullURL == "" {
-        protocol := os.Getenv("HEALTHCHECK_PROTOCOL")
-        if protocol == "" {
-            protocol = "http"   // set to http or https
-        }
-        host := os.Getenv("HEALTHCHECK_HOST")
-        if host == "" {
-            host = "localhost"  // or container name
-        }
-        port := os.Getenv("HEALTHCHECK_PORT")
-        if port == "" {
-            port = "8080"       // for http set to 80 , for https set to 443
-        }
-        path := os.Getenv("HEALTHCHECK_PATH")
-        if path == "" {
-            path = "/"          // or /healthz
-        }
-        fullURL = protocol + "://" + host + ":" + port + path
-    }
+	if parsed.ShowVersion {
+		fmt.Fprintf(stdout, "healthcheck version %s (commit %s, built %s)\n", version, gitCommit, buildDate)
+		return 0
+	}
 
-    skipTLSVerify := false
-    if val := os.Getenv("HEALTHCHECK_SKIP_TLS_VERIFY"); val != "" {
-        parsed, err := strconv.ParseBool(val)
-        if err == nil {
-            skipTLSVerify = parsed
-        } else {
-            log.Printf("[healthcheck] WARN: Invalid value for SKIP_TLS_VERIFY: %s", val)
-        }
-    }
+	if parsed.Help {
+		config.PrintUsage(stdout)
+		return 0
+	}
 
-    client := &http.Client{
-        Timeout: 3 * time.Second,
-        Transport: &http.Transport{
-            TLSClientConfig: &tls.Config{
-                InsecureSkipVerify: skipTLSVerify,
-            },
-        },
-    }
+	cfg := config.Load(config.WithArgs(parsed.Values, getenv))
 
-    req, err := http.NewRequest("GET", fullURL, nil)
-    if err != nil {
-        log.Fatalf("[healthcheck] ERROR: Could not create request: %v", err)
-    }
-    req.Header.Set("User-Agent", "healthcheck")
+	if err := check.Run(cfg); err != nil {
+		log.Printf("[healthcheck] ERROR: %v", err)
+		return 1
+	}
 
-    resp, err := client.Do(req)
-    if err != nil {
-        log.Fatalf("[healthcheck] ERROR: Healthcheck failed: %v", err)
-    }
-    defer resp.Body.Close()
-
-    if resp.StatusCode != http.StatusOK {
-        log.Fatalf("[healthcheck] ERROR: Unexpected status code %d", resp.StatusCode)
-    }
-
-    log.Println("[healthcheck] INFO: Healthcheck passed")
+	if !cfg.Quiet {
+		log.Println("[healthcheck] INFO: Healthcheck passed")
+	}
+	return 0
 }

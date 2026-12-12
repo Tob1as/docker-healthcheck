@@ -1,6 +1,4 @@
-.git
-.github
-.dockerignore
-.gitignore
-Dockerfile
-README.md
+# Only the prebuilt linux binaries are needed in the build context.
+*
+!build/healthcheck-linux-*
+build/*.sha256sum.txt

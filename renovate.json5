@@ -1,0 +1,19 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended'],
+  packageRules: [
+    {
+      // Renovate does not bump the go directive by default, see https://docs.renovatebot.com/modules/manager/gomod/
+      description: 'Keep the go directive in go.mod on the latest Go version',
+      matchManagers: ['gomod'],
+      matchDepNames: ['go'],
+      matchDepTypes: ['golang'],
+      rangeStrategy: 'bump',
+    },
+    {
+      description: 'Group GitHub Actions updates into one PR',
+      matchManagers: ['github-actions'],
+      groupName: 'GitHub Actions',
+    },
+  ],
+}

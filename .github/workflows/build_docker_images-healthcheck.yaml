@@ -1,24 +1,28 @@
 name: 'build docker images: healthcheck'
 
 on:
-  #push:
-  #  branches:
-  #    - 'main'
-  #    - 'master'
-  #  paths:
-  #    - 'Dockerfile'
-  #    - '.github/workflows/build_docker_images-healthcheck.yaml'
+  # Release: push a version tag, e.g. "git tag v1.0.0 && git push origin v1.0.0"
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  # Dev build: start manually in the GitHub GUI (Actions -> Run workflow -> branch master)
   workflow_dispatch:
   schedule:
-    - cron: '30 5 15 * *'  # At 05:30 on day-of-month 15.
+    - cron: '30 5 15 * *'  # At 05:30 on day-of-month 15 (dev build of the default branch).
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  docker:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build_date: ${{ steps.script.outputs.build_date }}
+      commit_hash: ${{ steps.script.outputs.commit_hash }}
+      version: ${{ steps.script.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,33 +33,122 @@ jobs:
           BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           BUILD_DATE_NUMERIC="${BUILD_DATE//[^[:digit:]]/}"
           COMMIT_HASH=${GITHUB_SHA::7}
+
+          # Version shown by the binary (--version):
+          #   release (tag v1.0.0) -> 1.0.0
+          #   dev build            -> <build date>.<commit hash>
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${BUILD_DATE_NUMERIC}.${COMMIT_HASH}"
+          fi
+
+          # Set output parameters to action.
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "commit_hash=${COMMIT_HASH}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: make test
+
+      # Builds all linux and windows binaries incl. sha256 checksums into build/.
+      - name: Build binaries
+        run: |
+          make build-all \
+            VERSION="${{ steps.script.outputs.version }}" \
+            GIT_COMMIT="${{ steps.script.outputs.commit_hash }}" \
+            BUILD_DATE="${{ steps.script.outputs.build_date }}"
+          ./build/healthcheck-linux-amd64 --version
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: build/
+          if-no-files-found: error
+
+  docker:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: build/
+
+      - name: Shell-Script
+        id: script
+        run: |
           GITHUB_REPO=${GITHUB_REPOSITORY,,}
           GITHUB_REPO_SHORT=${GITHUB_REPO#*/}
           GITHUB_REPO_SHORT=${GITHUB_REPO_SHORT#"docker-"}
           DOCKER_REPO=${{ secrets.DOCKER_USERNAME }}/${GITHUB_REPO_SHORT}
           REDHAT_QUAY_REPO=${{ secrets.REDHAT_QUAY_USERNAME }}/${GITHUB_REPO_SHORT}
 
-          #echo "ENVs: BUILD_DATE=${BUILD_DATE}, BUILD_DATE_NUMERIC=${BUILD_DATE_NUMERIC}, COMMIT_HASH=${COMMIT_HASH}"
-
           # OVERRIDE
           DOCKER_REPO=${{ secrets.DOCKER_USERNAME }}/tools
           REDHAT_QUAY_REPO=${{ secrets.REDHAT_QUAY_USERNAME }}/tools
-          
+
           # Set output parameters to action.
-          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
-          echo "build_date_numeric=${BUILD_DATE_NUMERIC}" >> "$GITHUB_OUTPUT"
-          echo "commit_hash=${COMMIT_HASH}" >> "$GITHUB_OUTPUT"
           echo "github_repo=${GITHUB_REPO}" >> "$GITHUB_OUTPUT"
           echo "docker_repo=${DOCKER_REPO}" >> "$GITHUB_OUTPUT"
           echo "redhat_quay_repo=${REDHAT_QUAY_REPO}" >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU
-        id: qemu
-        uses: docker/setup-qemu-action@v3
+      # Image tags on docker.io / quay.io (shared "tools" repository, prefixed with "healthcheck"):
+      #   release (tag v1.0.0):     healthcheck, healthcheck-1.0.0, healthcheck-1.0, healthcheck-1
+      #                             (pre-release v1.0.0-rc1: only healthcheck-1.0.0-rc1)
+      #   dev build (GUI/schedule): healthcheck-dev
+      #   every build:              healthcheck-<commit hash>
+      - name: Docker metadata (docker.io, quay.io)
+        id: meta_tools
+        uses: docker/metadata-action@v5
         with:
-          image: tonistiigi/binfmt:latest
-          platforms: all
+          images: |
+            docker.io/${{ steps.script.outputs.docker_repo }}
+            quay.io/${{ steps.script.outputs.redhat_quay_repo }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=healthcheck,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+            type=semver,pattern={{version}},prefix=healthcheck-
+            type=semver,pattern={{major}}.{{minor}},prefix=healthcheck-
+            type=semver,pattern={{major}},prefix=healthcheck-
+            type=raw,value=healthcheck-dev,enable=${{ github.ref_type != 'tag' }}
+            type=raw,value=healthcheck-${{ needs.build.outputs.commit_hash }}
 
+      # Image tags on ghcr.io (own repository, no prefix):
+      #   release (tag v1.0.0):     latest, 1.0.0, 1.0, 1  (pre-release v1.0.0-rc1: only 1.0.0-rc1)
+      #   dev build (GUI/schedule): dev
+      #   every build:              <commit hash>
+      - name: Docker metadata (ghcr.io)
+        id: meta_ghcr
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ steps.script.outputs.github_repo }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=dev,enable=${{ github.ref_type != 'tag' }}
+            type=raw,value=${{ needs.build.outputs.commit_hash }}
+
+      # No QEMU required: the Dockerfile only copies the prebuilt binary for each platform.
       - name: Set up Docker Buildx
         id: buildx
         uses: docker/setup-buildx-action@v3          
@@ -89,14 +182,14 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/ppc64le,linux/riscv64,linux/s390x,linux/386
           push: true
+          target: production
           build-args: |
-            BUILD_DATE=${{steps.script.outputs.build_date}}
-            VCS_REF=${{steps.script.outputs.commit_hash}}
+            BUILD_DATE=${{ needs.build.outputs.build_date }}
+            VCS_REF=${{ needs.build.outputs.commit_hash }}
+            VERSION=${{ needs.build.outputs.version }}
           tags: |
-            docker.io/${{steps.script.outputs.docker_repo}}:healthcheck
-            docker.io/${{steps.script.outputs.docker_repo}}:healthcheck-${{steps.script.outputs.commit_hash}}
-            quay.io/${{steps.script.outputs.redhat_quay_repo}}:healthcheck
-            ghcr.io/${{steps.script.outputs.github_repo}}:latest
+            ${{ steps.meta_tools.outputs.tags }}
+            ${{ steps.meta_ghcr.outputs.tags }}
 
       #- name: Docker Hub Description
       #  uses: peter-evans/dockerhub-description@v4
@@ -106,3 +199,33 @@ jobs:
       #    repository: ${{steps.script.outputs.docker_repo}}
       #    short-description: ${{ github.event.repository.description }}
       #    readme-filepath: README.md
+
+  release:
+    # Only for pushed version tags and only if the Docker image was built successfully.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: build/
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          PRERELEASE=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE=(--prerelease)  # e.g. v1.0.0-rc1
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            build/* \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag \
+            "${PRERELEASE[@]}"
